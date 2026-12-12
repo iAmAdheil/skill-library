@@ -22,11 +22,29 @@ SKILL_LIBRARY="${SKILL_LIBRARY:-$HOME/.agents/skill-library}"
 _skill_root() {
   local root
   root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
-  if [[ $root == $HOME ]]; then
+  if _skill_is_home $root; then
     echo "skill: $HOME is not a project. Its skills folders are global. Run this inside a project." >&2
     return 1
   fi
   print -r -- $root
+}
+
+# True if <path> is the home folder. :A removes a trailing slash and follows links.
+_skill_is_home() {  # <path>
+  [[ ${1:A} == "${HOME:A}" ]]
+}
+
+# Options: -f can be anywhere. Sets $force and $names of the caller.
+_skill_opts() {  # <command> <args>..
+  local cmd=$1 a; shift
+  for a in "$@"; do
+    case $a in
+      -f) force=1 ;;
+      -*) echo "$cmd: unknown option $a" >&2; return 1 ;;
+      *) names+=("$a") ;;
+    esac
+  done
+  (( ${#names} )) || { echo "usage: $cmd [-f] <name>..." >&2; return 1; }
 }
 
 # The 2 skill folders of a project.
@@ -45,7 +63,9 @@ _skill_exclude() {
 
 _skill_unexclude() {  # <exclude file> <name>
   [[ -n $1 && -f $1 ]] && grep -qxF "/.claude/skills/$2" "$1" || return 0
-  grep -vxF "/.claude/skills/$2" "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+  # grep returns 1 when no line is left. That is not an error.
+  grep -vxF "/.claude/skills/$2" "$1" > "$1.tmp"
+  if (( $? <= 1 )); then mv -- "$1.tmp" "$1"; else rm -f -- "$1.tmp"; return 1; fi
 }
 
 _skill_name_ok() {
@@ -89,7 +109,7 @@ skill-ls() {
   local root s d mark st line in_project=0
   local -a dirs names states
   root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
-  [[ $root != $HOME ]] && in_project=1
+  _skill_is_home $root || in_project=1
   dirs=(${(f)"$(_skill_dirs $root)"})
   echo "Library: $SKILL_LIBRARY"
   for s in "$SKILL_LIBRARY"/*(/N:t); do
@@ -122,15 +142,13 @@ skill-ls() {
 }
 
 skill-add() {
-  local force=0
-  [[ $1 == -f ]] && { force=1; shift }
-  (( $# )) || { echo "usage: skill-add [-f] <name>..." >&2; return 1; }
-  local root ex s d t blocked rc=0
-  local -a dirs
+  local force=0 root ex s d t blocked rc=0
+  local -a names dirs
+  _skill_opts skill-add "$@" || return 1
   root=$(_skill_root) || return 1
   ex=$(_skill_exclude "$root")
   dirs=(${(f)"$(_skill_dirs $root)"})
-  for s in "$@"; do
+  for s in "${names[@]}"; do
     _skill_name_ok "$s" || { rc=1; continue; }
     if [[ ! -d $SKILL_LIBRARY/$s ]]; then
       echo "skill-add: '$s' is not in $SKILL_LIBRARY" >&2; rc=1; continue
@@ -165,28 +183,31 @@ skill-add() {
 }
 
 skill-rm() {
-  local force=0
-  [[ $1 == -f ]] && { force=1; shift }
-  (( $# )) || { echo "usage: skill-rm [-f] <name>..." >&2; return 1; }
-  local root ex s d t found blocked rc=0
-  local -a dirs
+  local force=0 root ex s d t found blocked rc=0
+  local -a names dirs
+  _skill_opts skill-rm "$@" || return 1
   root=$(_skill_root) || return 1
   ex=$(_skill_exclude "$root")
   dirs=(${(f)"$(_skill_dirs $root)"})
-  for s in "$@"; do
+  for s in "${names[@]}"; do
     _skill_name_ok "$s" || { rc=1; continue; }
     # Check both copies first. If one copy is blocked, remove neither.
     found=0; blocked=0
     for d in $dirs; do
       t="$d/$s"
-      if [[ -L $t ]]; then
-        found=1
-      elif [[ -e $t ]]; then
-        found=1
-        if (( ! force )) && ! _skill_same $s $t; then
-          echo "skill-rm: $t has changes that are not in the library, or the skill is not in the library. Not removed. To remove it, use: skill-rm -f $s" >&2
-          blocked=1
-        fi
+      [[ -L $t || -e $t ]] || continue
+      found=1
+      [[ -L $t ]] && continue   # A link from the old skill-add.
+      (( force )) && continue
+      if [[ ! -d $t ]]; then
+        echo "skill-rm: $t is a file, not a skill folder. Not removed. To remove it, use: skill-rm -f $s" >&2
+        blocked=1
+      elif [[ ! -d $SKILL_LIBRARY/$s ]]; then
+        echo "skill-rm: $t is not from the library. Not removed. To remove it, use: skill-rm -f $s" >&2
+        blocked=1
+      elif ! _skill_same $s $t; then
+        echo "skill-rm: $t has changes that are not in the library. Not removed. To remove it, use: skill-rm -f $s" >&2
+        blocked=1
       fi
     done
     (( found )) || { echo "skill-rm: '$s' is not in this project." >&2; rc=1; continue; }
